@@ -32,14 +32,16 @@ TRUSTED = {"modelcontextprotocol", "anthropics", "anthropic", "microsoft",
            "awslabs", "stripe", "sentry", "elastic", "grafana", "docker",
            "jetbrains", "block", "pulumi", "hashicorp", "supabase", "notion"}
 
-# role -> (regexes on "name desc topics"). First match wins; else "Server".
+# role -> regex on "name desc topics". First match wins; else "Server" (the
+# common case). "Awesome List" is handled separately in classify() by name/topic,
+# not by a blob regex, so a *server* merely described as "awesome" isn't a list.
+# Bare "client"/"host" were removed — they matched "any MCP client"/"self-hosted"
+# and mislabelled servers; only genuine client/host signals remain.
 ROLES = [
-    ("Awesome List",   r"\bawesome\b"),
-    ("Registry / Directory", r"\b(registry|directory|catalog|list of|hub|marketplace|index)\b"),
-    ("Client / Host",  r"\b(client|host|desktop app|chat client|frontend)\b"),
-    ("Framework / SDK",r"\b(sdk|framework|library|boilerplate|template|starter|scaffold|toolkit|builder)\b"),
-    ("Gateway / Proxy",r"\b(gateway|proxy|router|bridge|aggregat|middleware|manager|supergateway)\b"),
-    ("Server",         r"\bserver\b"),
+    ("Registry / Directory", r"\b(registry|directory|catalog|marketplace)\b"),
+    ("Gateway / Proxy", r"\b(gateway|proxy|router|aggregat\w+|supergateway|middleware|bridge)\b"),
+    ("Framework / SDK", r"\b(sdk|framework|boilerplate|template|starter|scaffold|toolkit|library)\b"),
+    ("Client / Host", r"\bdesktop app\w*\b|\bchat ui\b|\bgui\b|\bhost application\b|\bcli host\b|\bmcp host\b|\bstandalone (client|app)\b"),
 ]
 # domain -> keywords (checked on "name desc topics"); multiple may apply.
 DOMAINS = {
@@ -56,6 +58,16 @@ DOMAINS = {
     "Finance / Crypto":r"\b(finance|stock|trading|crypto|blockchain|ethereum|bitcoin|payment|stripe|bank)\b",
     "Monitoring":      r"\b(monitor|observability|log|metric|trace|sentry|grafana|prometheus|datadog)\b",
 }
+# Primary category = strongest domain (most keyword hits); ties broken by this
+# order. SPECIFIC function domains first; the ubiquitous/generic buckets last —
+# every MCP server is "AI/LLM"-adjacent, so that is the least distinguishing
+# label and only wins when nothing more specific applies (a postgres server
+# "for AI agents" should file under Database, not AI / LLM).
+DOMAIN_PRIORITY = [
+    "Database / Data", "Finance / Crypto", "Communication", "Browser / Automation",
+    "Monitoring", "Security", "DevOps / Cloud", "Productivity",
+    "Filesystem / Local", "Dev Tools", "Web / Search", "AI / LLM",
+]
 MCP_RE = re.compile(r"\bmcp\b|model[- ]context[- ]protocol", re.I)
 
 
@@ -103,45 +115,77 @@ def discover():
     return list(found.values())
 
 
-MCP_TOPICS = {"mcp", "mcp-server", "mcp-client", "model-context-protocol",
-              "modelcontextprotocol", "mcp-tools"}
+# MCP-specific topics — a *dedicated* MCP tag, not a bare "mcp" among many.
+MCP_TOPICS = {"mcp-server", "mcp-servers", "mcp-client", "mcp-clients",
+              "model-context-protocol", "modelcontextprotocol", "mcp-tools",
+              "mcp-gateway", "mcp-registry"}
+MCP_DESC_PHRASES = ("model context protocol", "mcp server", "mcp client",
+                    "mcp tool", "mcp gateway", "mcp registry")
 
 
 def is_mcp(it):
-    name = it.get("name", "").lower()
+    # MCP must be the repo's SUBJECT, not a passing tag. A bare "mcp" topic (or a
+    # passing "mcp" in the README) let in a book, a gym app, LocalAI, mempalace,
+    # etc. — so require MCP in the name, a dedicated MCP topic, or an MCP phrase
+    # in the description. The old star-cap heuristic is no longer needed.
+    name = (it.get("name") or "").lower()
     desc = (it.get("description") or "").lower()
-    # Strong signal: MCP is in the identity (name or described purpose).
-    if re.search(r"\bmcp\b", name) or "model-context-protocol" in name \
-            or "model context protocol" in desc:
+    topics = {t.lower() for t in (it.get("topics") or [])}
+    if re.search(r"\bmcp\b", name) or "model-context-protocol" in name:
         return True
-    # Weak signal: only a topic tag or a passing "mcp" in the description. Genuine
-    # MCP-dedicated repos are small/medium; 200k-star general platforms merely tag
-    # the topic, and fake-starred spam repos claim impossible counts. Gate by stars.
-    # ponytail: 80k star cap; raise it if a real MCP-first repo ever grows past it.
-    weak = bool(it.get("topics")) and bool(MCP_TOPICS & set(it["topics"]))
-    weak = weak or bool(re.search(r"\bmcp\b", desc))
-    return weak and it.get("stargazers_count", 0) < 80000
+    if topics & MCP_TOPICS:
+        return True
+    return any(p in desc for p in MCP_DESC_PHRASES)
 
 
 def classify(it):
-    blob = f"{it.get('name','')} {it.get('description','') or ''} {' '.join(it.get('topics',[]))}".lower()
-    role = next((name for name, rx in ROLES if re.search(rx, blob)), "Server")
-    domains = [d for d, rx in DOMAINS.items() if re.search(rx, blob)] or ["Other"]
+    name = (it.get("name") or "").lower()
+    topics = [t.lower() for t in (it.get("topics") or [])]
+    blob = f"{name} {it.get('description') or ''} {' '.join(topics)}".lower()
+
+    # Awesome lists identify by name/topic, never by a stray "awesome" in prose.
+    if name.startswith("awesome") or "awesome" in topics or "awesome list" in blob:
+        role = "Awesome List"
+    # A repo *named* like a client/desktop app is one; "mcp client" in a server's
+    # description ("exposes X to any MCP client") is not a client signal.
+    elif re.search(r"\b(client|desktop)\b", name):
+        role = "Client / Host"
+    else:
+        role = next((n for n, rx in ROLES if re.search(rx, blob)), "Server")
+
+    # Primary = strongest SPECIFIC domain (most keyword hits, ties by
+    # DOMAIN_PRIORITY). AI / LLM is ubiquitous in MCP, so it leads only when no
+    # concrete domain matches; otherwise it rides along as a subcategory.
+    scored = []
+    for d, rx in DOMAINS.items():
+        hits = len(re.findall(rx, blob))
+        if hits:
+            scored.append((hits, d))
+    specific = [x for x in scored if x[1] != "AI / LLM"]
+    pool = specific or scored
+    pool.sort(key=lambda hd: (-hd[0], DOMAIN_PRIORITY.index(hd[1])))
+    domains = [d for _, d in pool] or ["Other"]
+    if any(d == "AI / LLM" for _, d in scored) and "AI / LLM" not in domains:
+        domains.append("AI / LLM")
     return role, domains[:3]
 
 
 def score(it, role, prev_stars, s7):
-    stars = it.get("stargazers_count", 0)
-    topics = it.get("topics", [])
-    quality = min(100, int(12 * math.log10(stars + 10)))
-    if it.get("license"): quality += 8
-    if it.get("description"): quality += 6
+    stars = it.get("stargazers_count", 0) or 0
+    topics = it.get("topics", []) or []
+    # Quality reflects project substance, NOT popularity — stars are their own
+    # signal (and the default sort). A log(stars) term just made "quality" a
+    # second popularity score that buried good new servers.
+    quality = 30
+    if it.get("license"): quality += 25
+    if it.get("description"): quality += 15
     updated = it.get("pushed_at") or it.get("updated_at") or ""
     fresh = updated >= (datetime.now(timezone.utc) - timedelta(days=90)).isoformat()
-    if fresh: quality += 8
+    if fresh: quality += 20
+    if topics: quality += 10
     quality = min(100, quality)
     relevance = 20 + 10 * sum(t in {"mcp", "mcp-server", "model-context-protocol"} for t in topics)
-    relevance += 8 if re.search(r"\bmcp\b", it.get("name", ""), re.I) else 0
+    relevance += 8 if re.search(r"\bmcp\b", it.get("name") or "", re.I) else 0
     s1 = max(0, stars - prev_stars) if prev_stars is not None else 0
     trend = round(s7 / math.sqrt(stars + 30), 2)
     return min(100, relevance), quality, s1, trend
@@ -273,6 +317,29 @@ def selftest():
     assert not is_mcp({"name": "flask", "description": "web framework", "topics": []})
     doc = build([fake], prev={}, hist7={})
     assert doc["repo_count"] == 1 and doc["repos"][0]["is_new"] is True
+
+    # --- regression guards for the QA fixes ---
+    # 1. a bare "mcp" topic among unrelated topics must NOT qualify
+    assert not is_mcp({"name": "mempalace", "description": "AI memory system",
+                       "topics": ["ai", "mcp", "memory"], "stargazers_count": 60000})
+    # 2. a server that merely mentions "mcp client" stays a Server
+    assert classify({"name": "pg-mcp", "description": "MCP server for any MCP client",
+                     "topics": ["mcp-server"]})[0] == "Server"
+    # 3. "awesome" in prose (not name/topic) must not make a List
+    assert classify({"name": "x-mcp", "description": "an awesome MCP server",
+                     "topics": ["mcp-server"]})[0] == "Server"
+    # 4. a concrete domain beats the ubiquitous AI/LLM label; a pure AI tool keeps it
+    assert classify({"name": "pg-mcp", "description": "MCP server for postgres, works with AI agents",
+                     "topics": ["mcp-server"]})[1][0] == "Database / Data"
+    assert classify({"name": "mem-mcp", "description": "long-term memory and RAG for LLM agents",
+                     "topics": ["mcp-server"]})[1][0] == "AI / LLM"
+    # 5. quality must not depend on stars
+    base = {"license": {"spdx_id": "MIT"}, "description": "d", "topics": ["mcp"],
+            "pushed_at": datetime.now(timezone.utc).isoformat()}
+    assert (score({**base, "stargazers_count": 10}, "Server", None, 0)[1]
+            == score({**base, "stargazers_count": 99999}, "Server", None, 0)[1])
+    # 6. robustness: a null name must not crash
+    assert is_mcp({"name": None, "description": None, "topics": None}) is False
     print("selftest OK")
 
 
